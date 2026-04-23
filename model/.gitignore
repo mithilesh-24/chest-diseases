@@ -1,0 +1,7 @@
+*.pth
+*.h5
+*.hdf5
+*.onnx
+*.pt
+*.tflite
+*.pb
