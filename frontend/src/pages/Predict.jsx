@@ -1,34 +1,119 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import UploadBox from "../components/UploadBox";
 import ResultCard from "../components/ResultCard";
 import Loader from "../components/Loader";
-import { predict, submitReview } from "../services/api";
+import { submitReview } from "../services/api";
 import { FiSend } from "react-icons/fi";
+
+const API_BASE = "http://localhost:5000";
 
 function Predict({ token, user }) {
   const [file, setFile] = useState(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
+  const [progress, setProgress] = useState(0);
+  const [currentStage, setCurrentStage] = useState("segmentation");
+  const [eta, setEta] = useState(14);
+  const [completed, setCompleted] = useState(false);
   const [reviewForm, setReviewForm] = useState({ rating: 5, feedback: "", prediction_accurate: null });
   const [reviewSent, setReviewSent] = useState(false);
+  const abortRef = useRef(null);
 
   const handlePredict = async () => {
     if (!file) return;
     setLoading(true);
     setError("");
     setResult(null);
+    setProgress(0);
+    setCurrentStage("segmentation");
+    setEta(14);
+    setCompleted(false);
 
     const formData = new FormData();
     formData.append("image", file);
 
     try {
-      const res = await predict(formData);
-      setResult(res.data);
+      const headers = {};
+      const storedToken = localStorage.getItem("token");
+      if (storedToken) {
+        headers["Authorization"] = `Bearer ${storedToken}`;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const response = await fetch(`${API_BASE}/predict`, {
+        method: "POST",
+        body: formData,
+        headers,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errData = await response.json();
+        setError(errData.error || "Prediction failed.");
+        setLoading(false);
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop();
+
+        for (const part of parts) {
+          if (!part.trim()) continue;
+
+          const lines = part.split("\n");
+          let eventType = null;
+          let dataStr = "";
+
+          for (const line of lines) {
+            if (line.startsWith("event: ")) {
+              eventType = line.slice(7).trim();
+            } else if (line.startsWith("data: ")) {
+              dataStr += line.slice(6);
+            }
+          }
+
+          if (!dataStr) continue;
+
+          let data;
+          try {
+            data = JSON.parse(dataStr);
+          } catch {
+            continue;
+          }
+
+          if (eventType === "progress") {
+            setProgress(data.progress);
+            setCurrentStage(data.stage);
+            setEta(data.eta);
+            if (data.stage === "completed") {
+              setCompleted(true);
+            }
+          } else if (eventType === "result") {
+            setResult(data);
+            setLoading(false);
+          } else if (eventType === "error") {
+            setError(data.error);
+            setLoading(false);
+          }
+        }
+      }
     } catch (err) {
-      const msg = err.response?.data?.error || "Prediction failed. Please try again.";
-      setError(msg);
-    } finally {
+      if (err.name !== "AbortError") {
+        setError("Prediction failed. Please try again.");
+      }
       setLoading(false);
     }
   };
@@ -73,7 +158,14 @@ function Predict({ token, user }) {
         </button>
       </div>
 
-      {loading && <Loader />}
+      {loading && (
+        <Loader
+          progress={progress}
+          currentStage={currentStage}
+          eta={eta}
+          completed={completed}
+        />
+      )}
 
       {error && <div className="error-banner glass">{error}</div>}
 
